@@ -350,17 +350,27 @@ export const register: Register = (on, options) => {
     return next(e)
   }).catch(($, e, next) => next(e)) // fail open: never get in Claude Code's way
 
-  // /compact replaces the history with a summary: the old cache is useless and
-  // the next request writes a much smaller one.
-  on('classic.PostCompact', async ($, e, next) => {
-    const prev = await read($, last)
-    if (prev) {
-      // estimated, never read from usage(): it still holds the size before the compact (issue #11)
-      compactSummary = Math.round(e.compact_summary.length / 4)
-      await save($, { ...prev, prefix: compactPrefix(e.compact_summary.length, prev.prefix), out: 0, resetBy: 'compact', warned: false })
-    }
-    return next(e)
-  }).catch(($, e, next) => next(e)) // fail open: never get in Claude Code's way
+  // Fork: every compaction (/compact, auto, a mod such as idle-compact). Its own request reads this
+  // chat's prefix, so system and tools stay cached a new full lifetime from its start; only the
+  // summary is new, written by the next request. (classic.PostCompact missed mod compactions:
+  // the bar kept the last turn's time and showed "cache expired" while the cache was warm.)
+  on('session.compact', async ($, e, next) => {
+    const startedAt = await $.clock.now()
+    const r = await next(e)
+    try {
+      const prev = await read($, last)
+      if (!e.agentId && e.trigger !== 'precompute' && !r.skip && prev) {
+        // tokensAfter is the summary alone; without it, the kept messages' text (chars / 4).
+        // Never usage(): it still holds the size before the compact (issue #11)
+        const summary = r.tokensAfter ?? Math.round(r.messages.reduce((n, m) => n + m.text.length, 0) / 4)
+        const prefix = compactPrefix(summary, prev.prefix)
+        compactSummary = summary
+        const { resetBy: _r, isEstimate: _e, ...base } = prev
+        await save($, { ...base, at: startedAt, prefix, out: Math.min(summary, prefix), warned: false })
+      }
+    } catch {} // fail open: the compaction stands whatever the bar does
+    return r
+  })
 
   // Warns (never blocks) when you send into a red chat.
   on('prompt.submit', async ($, e, next) => {

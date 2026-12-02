@@ -163,8 +163,8 @@ export function haikuEstimate() {
 }
 
 /** The chat's size right after /compact: the summary plus what comes back with it, never above the size before. */
-export function compactPrefix(summaryChars: number, before: number): number {
-  return Math.min(before, Math.round(summaryChars / 4) + (compactAdd ?? fresh ?? 20_000))
+export function compactPrefix(summaryTokens: number, before: number): number {
+  return Math.min(before, summaryTokens + (compactAdd ?? fresh ?? 20_000))
 }
 
 // The one saving calculation, for the bar (Haiku estimated) and the handoff's notice (Haiku measured):

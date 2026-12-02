@@ -33,7 +33,11 @@ function engine(on: On, opts: { store?: Record<string, unknown>; state?: unknown
   on('session.end', (_, e) => ({ sessionId: e.sessionId }))
   on('classic.SessionStart', () => ({}))
   on('classic.PostModelSwitch', () => ({}))
-  on('classic.PostCompact', () => ({}))
+  let compacted: { ms: number; result: object } = { ms: 0, result: {} }
+  on('session.compact', async () => {
+    if (compacted.ms) await clock.advance(compacted.ms)
+    return ('skip' in compacted.result ? compacted.result : { messages: [{ role: 'user', text: 'summary', toolUses: [] }], ...compacted.result }) as never
+  })
   const commands: string[] = []
   on('command.register', (_, e) => { commands.push((e as { name: string }).name); return { value: { command: 'cache' } } as never })
   on('ui.toast', (_, e) => { toasts.push(JSON.stringify(e)); return { value: undefined } })
@@ -53,6 +57,11 @@ function engine(on: On, opts: { store?: Record<string, unknown>; state?: unknown
     toasts,
     commands,
     steps,
+    // a compaction (trigger plugin, as idle-compact runs it) taking `ms`; `result` is the engine's
+    async compact($: Dollar, result: object, ms = 0) {
+      compacted = { ms, result }
+      await $.session.compact({ trigger: 'plugin', messages: [{ role: 'user', text: 'the chat', toolUses: [] }] } as never)
+    },
     async reply($: Dollar, u: Usage, agentId?: string) {
       usage = u
       const s = $.turn.step({ turnId: 't', index: 0, model: u.model ?? 'claude-opus-5-5', messageCount: 2, ...(agentId ? { agentId } : {}) })
@@ -141,19 +150,46 @@ test('after model switches and a compact, the next reply counts down from a full
   const sw = { requested_model: 'haiku', context_tokens: 228_000, prompt_cache_warm: true, cache_ttl: '5m', estimated_cache_write_usd: 1, pricing: 'catalog', source: 'command' }
   await $.classic.PostModelSwitch({ ...sw, from_model: 'claude-opus-5-5', to_model: 'claude-haiku-5-5' } as never)
   await $.classic.PostModelSwitch({ ...sw, from_model: 'claude-haiku-5-5', to_model: 'claude-opus-5-5' } as never)
-  await $.classic.PostCompact({ trigger: 'manual', compact_summary: 'x'.repeat(40_000) } as never)
+  await w.compact($, { tokensAfter: 10_000 })
   await w.clock.advance(20 * MIN)
   await $.classic.SessionStart({ source: 'compact', session_id: 'chat-1', seconds_since_last_response: 1200, context_tokens: 30_000, prompt_cache_likely_expired: true, model: 'claude-opus-5-5' } as never)
   await w.reply($, { read: 0, write: 30_000 })
   await expectBar($, '🟢 60 min left · next message ≈ <$0.01 · 30K / 1M · ✅ Keep going')
 })
 
-test('compact resets the cache at once', async ($, on) => {
+test('compact: system and tools stay cached, only the summary is written', async ($, on) => {
   const w = engine(on)
   await start($)
   await w.reply($, { read: 228_000, write: 0 })
-  await $.classic.PostCompact({ trigger: 'manual', compact_summary: 'x'.repeat(40_000) } as never)
-  await expectBar($, '🟠 cache reset (chat compacted) · next message ≈ $0.24 (40× more) · 30K / 1M · Small chat, fine to keep going')
+  await w.compact($, { tokensAfter: 10_000 })
+  await expectBar($, '🟢 60 min left · next message ≈ $0.08 · 30K / 1M · ✅ Keep going')
+})
+
+// Seen live 2026-11-27: idle-compact compacted at 50 min, then at 60 min the bar said "cache expired".
+test('idle compaction: the countdown restarts from the compaction, not the last turn', async ($, on) => {
+  const w = engine(on)
+  await start($)
+  await w.reply($, { read: 286_000, write: 0 })
+  await w.clock.advance(50 * MIN)
+  await w.compact($, { tokensAfter: 34_000 }, 2 * MIN)
+  await w.clock.advance(15 * MIN) // 67 min after the last turn
+  await expectBar($, '🟢 43 min left · next message ≈ $0.28 · 54K / 1M · ✅ Keep going')
+})
+
+test('compact: no tokensAfter, the summary is estimated from the kept text', async ($, on) => {
+  const w = engine(on)
+  await start($)
+  await w.reply($, { read: 228_000, write: 0 })
+  await w.compact($, { messages: [{ role: 'user', text: 'x'.repeat(40_000), toolUses: [] }] })
+  await expectBar($, '🟢 60 min left · next message ≈ $0.08 · 30K / 1M · ✅ Keep going')
+})
+
+test('compact: a skipped compaction leaves the bar as it was', async ($, on) => {
+  const w = engine(on)
+  await start($)
+  await w.reply($, { read: 228_000, write: 0 })
+  await w.compact($, { skip: 'off' })
+  expect((await bars($))[0]).toContain(' · 228K / 1M · ')
 })
 
 test('older chat: filled in on resume, no reply needed', async ($, on) => {
@@ -755,8 +791,8 @@ test('compact: a 0 from the engine is not a free rebuild (issue #5)', async ($, 
   const w = engine(on, { contextTokens: 0 })
   await start($)
   await w.reply($, { read: 228_000, write: 0 })
-  await $.classic.PostCompact({ trigger: 'manual', compact_summary: 'x'.repeat(40_000) } as never)
-  await expectBar($, '🟠 cache reset (chat compacted) · next message ≈ $0.24 (40× more) · 30K / 1M · Small chat, fine to keep going')
+  await w.compact($, { tokensAfter: 10_000 })
+  await expectBar($, '🟢 60 min left · next message ≈ $0.08 · 30K / 1M · ✅ Keep going')
 })
 
 // Seen live 2.1.329 (issue #11): at PostCompact usage() still reports the size before the compact.
@@ -764,18 +800,18 @@ test('compact: the size from before the compact is not used (issue #11)', async 
   const w = engine(on, { contextTokens: 228_000 })
   await start($)
   await w.reply($, { read: 228_000, write: 0 })
-  await $.classic.PostCompact({ trigger: 'manual', compact_summary: 'x'.repeat(40_000) } as never)
-  await expectBar($, '🟠 cache reset (chat compacted) · next message ≈ $0.24 (40× more) · 30K / 1M · Small chat, fine to keep going')
+  await w.compact($, { tokensAfter: 10_000 })
+  await expectBar($, '🟢 60 min left · next message ≈ $0.08 · 30K / 1M · ✅ Keep going')
 })
 
 test('compact: what comes back besides the summary is learned from your own next request (issue #11)', async ($, on) => {
   const w = engine(on)
   await start($)
   await w.reply($, { read: 228_000, write: 0 })
-  await $.classic.PostCompact({ trigger: 'manual', compact_summary: 'x'.repeat(40_000) } as never) // 10K summary
+  await w.compact($, { tokensAfter: 10_000 }) // 10K summary
   await w.reply($, { read: 0, write: 70_000 }) // 60K came back with it
   await w.reply($, { read: 228_000, write: 0 })
-  await $.classic.PostCompact({ trigger: 'manual', compact_summary: 'x'.repeat(40_000) } as never)
+  await w.compact($, { tokensAfter: 10_000 })
   expect((await bars($))[0]).toContain(' · 70K / 1M · ')
 })
 
@@ -783,7 +819,7 @@ test('compact: the estimate never exceeds the size before the compact', async ($
   const w = engine(on)
   await start($)
   await w.reply($, { read: 25_000, write: 0 })
-  await $.classic.PostCompact({ trigger: 'manual', compact_summary: 'x'.repeat(40_000) } as never) // 10K + 20K default > 25K
+  await w.compact($, { tokensAfter: 10_000 }) // 10K + 20K default > 25K
   expect((await bars($))[0]).toContain(' · 25K / 1M · ')
 })
 

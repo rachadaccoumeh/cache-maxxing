@@ -295,12 +295,12 @@ test('handoff estimate: Haiku in and out and the brief are medians of your own h
 })
 
 test('compact estimate: summary plus your learned overhead, never above the size before (issue #11)', () => {
-  expect(compactPrefix(40_000, 228_000)).toBe(30_000) // 10K + 20K default
+  expect(compactPrefix(10_000, 228_000)).toBe(30_000) // 10K + 20K default
   setLearned('fresh', [26_000, 26_000, 26_000])
-  expect(compactPrefix(40_000, 228_000)).toBe(36_000) // no compact seen yet: your fresh-chat start
+  expect(compactPrefix(10_000, 228_000)).toBe(36_000) // no compact seen yet: your fresh-chat start
   setLearned('compact', [64_000])
-  expect(compactPrefix(40_000, 228_000)).toBe(74_000)
-  expect(compactPrefix(40_000, 56_000)).toBe(56_000) // a small chat barely shrinks
+  expect(compactPrefix(10_000, 228_000)).toBe(74_000)
+  expect(compactPrefix(10_000, 56_000)).toBe(56_000) // a small chat barely shrinks
   setLearned('compact', undefined)
   setLearned('fresh', undefined)
 })

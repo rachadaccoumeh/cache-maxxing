@@ -4,6 +4,11 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-11-28 (fork)
+
+### Fixed
+- After a compaction started by another mod (idle-compact), the bar kept the last turn's time and showed "cache expired" at 60 minutes, priced on the size before the compact. The bar now hears every compaction (`session.compact`: `/compact`, auto and mods) and counts a new hour from its start, because the compaction request keeps the system prompt and tools cached. Only the summary is priced as written. It no longer shows "cache reset (chat compacted)".
+
 ## [0.5.1] - 2026-11-21
 
 Thanks to @sircoderin (#11) for the report with the transcript figures that pinned it down.
