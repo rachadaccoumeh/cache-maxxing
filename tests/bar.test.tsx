@@ -26,8 +26,9 @@ function engine(on: On, opts: { store?: Record<string, unknown>; state?: unknown
   const toasts: string[] = []
   let usage: Usage = { read: 0, write: 0 }
   const steps = { n: 0 } // main-model requests the engine saw
-  on('session.id', () => ({ value: 'chat-1' }))
-  on('session.model', () => ({ value: 'claude-opus-5-5' }))
+  const chat = { id: 'chat-1', model: 'claude-opus-5-5' }
+  on('session.id', () => ({ value: chat.id }))
+  on('session.model', () => ({ value: chat.model }))
   on('session.usage', () => ({ value: { startedAt: T0, context: { window: 1_000_000, ...(opts.contextTokens !== undefined ? { tokens: opts.contextTokens } : {}) } } }) as never)
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.end', (_, e) => ({ sessionId: e.sessionId }))
@@ -54,6 +55,7 @@ function engine(on: On, opts: { store?: Record<string, unknown>; state?: unknown
   })
   return {
     clock,
+    chat,
     toasts,
     commands,
     steps,
@@ -140,6 +142,35 @@ test('model switch re-prices at once; a resume "switch" does not', async ($, on)
   expect((await bars($))[0]?.startsWith('🟢')).toBe(true)
   await $.classic.PostModelSwitch({ ...sw, from_model: 'claude-opus-5-5', to_model: 'claude-sonnet-5-5', source: 'command' } as never)
   await expectBar($, '🔴 cache reset (model changed) · next message ≈ $0.91 (40× more) · 228K / 1M · 🔄 Try /handoff to save 170K tokens | $0.73')
+})
+
+// A company account's guard (cc-plugin-sec-default) hides classic.PostModelSwitch from this plugin.
+test('model switch with no PostModelSwitch re-prices within a second', async ($, on) => {
+  const w = engine(on)
+  await start($)
+  await w.reply($, { read: 228_000, write: 0 })
+  await w.clock.advance(1000)
+  w.chat.model = 'claude-sonnet-5-5'
+  await w.clock.advance(1000)
+  await expectBar($, '🔴 cache reset (model changed) · next message ≈ $0.91 (40× more) · 228K / 1M · 🔄 Try /handoff to save 170K tokens | $0.73')
+  await w.reply($, { read: 0, write: 228_000, model: 'claude-sonnet-5-5' })
+  await w.clock.advance(5000)
+  expect((await bars($))[0]?.startsWith('🟢')).toBe(true) // the reply on the new model made a new cache
+})
+
+test('a model that changes with the chat, or back to the record\'s own, is no switch', async ($, on) => {
+  const w = engine(on)
+  w.chat.model = 'claude-sonnet-5-5' // the default, until the resumed chat's own model is restored
+  await start($)
+  await w.reply($, { read: 228_000, write: 0 }) // on Opus
+  await w.clock.advance(1000)
+  w.chat.model = 'claude-opus-5-5[1m]'
+  await w.clock.advance(1000)
+  expect((await bars($))[0]?.startsWith('🟢')).toBe(true)
+  w.chat.id = 'chat-2'
+  w.chat.model = 'claude-haiku-5-5'
+  await w.clock.advance(1000)
+  expect((await bars($))[0]?.startsWith('🟢')).toBe(true)
 })
 
 // Seen live 2026-11-16: /model switches then /compact left the next reply's countdown at 5:00.
@@ -346,6 +377,35 @@ test('handoff: it clears to a fresh chat and puts the line in its box, unsent', 
   expect(h.calls.fills.length).toBe(1)
   expect(h.calls.fills[0]).toMatch(/^Read \.claude\/handoffs\/.+-chat-1\.md and continue from where we left off\.$/)
   await expectBar($, WAITING)
+})
+
+// A company account's guard (cc-plugin-sec-default) hides classic.SessionStart from this plugin.
+test('handoff: with no SessionStart the line still lands in the fresh chat, once', async ($, on) => {
+  const h = handoffEngine(on)
+  await start($, 'terminal')
+  await handoff($)
+  await h.clock.advance(1)
+  await w8()
+  expect(h.calls.fills).toEqual([]) // the old chat is still open: its box is left alone
+  h.chat.id = 'chat-2'
+  await settle(h)
+  expect(h.calls.fills.length).toBe(1)
+  expect(h.calls.fills[0]).toMatch(/^Read \.claude\/handoffs\/.+-chat-1\.md and continue from where we left off\.$/)
+  await $.classic.SessionStart({ source: 'clear', session_id: 'chat-2', model: 'claude-opus-5-5' } as never)
+  await w8()
+  expect(h.calls.fills.length).toBe(1)
+})
+
+test('handoff: the line is not put in twice when SessionStart came first', async ($, on) => {
+  const h = handoffEngine(on)
+  await start($, 'terminal')
+  await handoff($)
+  await h.clock.advance(1)
+  await w8()
+  h.chat.id = 'chat-2'
+  await $.classic.SessionStart({ source: 'clear', session_id: 'chat-2', model: 'claude-opus-5-5' } as never)
+  await settle(h)
+  expect(h.calls.fills.length).toBe(1)
 })
 
 // Seen live at 23:31 in VS Code: /clear refused right after the command, the session still busy.

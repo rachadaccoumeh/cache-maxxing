@@ -4,6 +4,12 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.5.3] - 2026-12-03 (fork)
+
+### Fixed
+- `/handoff` on a Team or Enterprise account: the fresh chat's box stayed empty, because Claude Code's built-in `cc-plugin-sec-default` hides `classic.SessionStart` from plugins a person installs. The line is now also put in once the session id changes after the plugin's own `/clear`.
+- A model change on such an account kept the old model's price until the next reply, because `classic.PostModelSwitch` is hidden too. The one-second timer now also compares the session's model.
+
 ## [0.5.2] - 2026-11-28 (fork)
 
 ### Fixed

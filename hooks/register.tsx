@@ -7,7 +7,7 @@ import type { Rec } from '../types'
 import { assembleBrief, briefPrompt, extractFacts, handoffPath, isValidBrief, parseSkill, savingsLine, seedLine, transcriptGuess } from './handoff'
 import type { Numbers } from './handoff'
 import { type Learned, HANDOFF_MODEL, PRICES_DATE, WAITING, addStats, bundledPrices, costs, decide, fromSessionStart, haikuUsd, handoffSaving, priceOf, readSettings, compactPrefix, sendWarning, setLearned, setPriceOverride, statsFromTranscript, statsText, sumStats, ttlFor, ttlFromUsage, validatePrices } from './logic'
-import type { Stats } from './logic'
+import type { Settings, Stats } from './logic'
 
 const KEEP_MS = 7 * 24 * 60 * 60 * 1000 // saved chats older than this are pruned; an older chat refills on resume
 const STATS_KEEP_MS = 90 * 24 * 60 * 60 * 1000 // a chat's /cache-stats counts (your call); then folded into st:retired
@@ -49,22 +49,66 @@ async function copyOrSay($: EngineInterface, line: string) {
   $.ui.toast(c.isCopied ? `Handoff line copied. Paste it into a new chat: ${line}` : `Start a new chat and send: ${line}`)
 }
 
+// Puts the waiting handoff line in the fresh chat's box, once; sending stays the user's.
+async function seedFreshChat($: EngineInterface) {
+  const seed = pendingSeed
+  pendingSeed = undefined
+  if (!seed || (await $.clock.now()) - seed.at >= SEED_MS) return
+  const f = await $.prompt.fill({ text: seed.line }).catch(() => ({ isFilled: false }))
+  if (!f.isFilled) await copyOrSay($, seed.line)
+}
+
+const SEED_CHECK_MS = [500, 1_500, 3_000]
 // /clear is refused while the session is still busy right after the command (seen live at
 // 23:31: rejected before queueing, while Claude Code started its own background request),
 // so retry a few times before falling back. Every refusal reason goes to the debug log.
 const CLEAR_RETRY_MS = [0, 500, 1_500, 3_000]
 async function clearThenSeed($: EngineInterface, line: string) {
+  const oldChat = await $.session.id()
   for (const wait of CLEAR_RETRY_MS) {
     if (wait) await $.clock.sleep(wait)
     try {
       await $.command.run({ command: 'clear' })
-      return // the clear SessionStart puts the line in the fresh chat's box
     } catch (err) {
       $.ui.log(`cache-maxxing: /clear refused after ${wait} ms: ${String(err)}`, { to: 'debug' })
+      continue
     }
+    // The clear SessionStart puts the line in the fresh chat's box. Fork: on a Team or Enterprise
+    // account cc-plugin-sec-default hides that event, so the new session id is the sign there.
+    for (const ms of SEED_CHECK_MS) {
+      await $.clock.sleep(ms)
+      if (!pendingSeed) return
+      if ((await $.session.id()) !== oldChat) return seedFreshChat($)
+    }
+    return
   }
   pendingSeed = undefined
   await copyOrSay($, line)
+}
+
+// Fork: a Team or Enterprise account hides classic.PostModelSwitch (cc-plugin-sec-default), so the
+// ticker also compares the model with the one it saw a second ago in the same chat.
+let seen: { chat: string; model: string } | undefined
+async function watchModel($: EngineInterface, settings: Settings) {
+  const now = { chat: await $.session.id(), model: (await $.session.model()).replace(/\[.*\]$/, '') }
+  const before = seen
+  seen = now
+  if (before?.chat === now.chat && before.model !== now.model) await switched($, now.model, undefined, settings)
+}
+
+// The cache belongs to the model: a switch drops it, so the next message is priced on the new one.
+async function switched($: EngineInterface, model: string, contextTokens: number | undefined, settings: Settings) {
+  const prev = await read($, last)
+  if (!prev || prev.model === model) return
+  await save($, {
+    ...prev,
+    model,
+    prefix: contextTokens || prev.prefix,
+    ttlMin: ttlFromUsage(settings.memoryMinutes, {}, prev.ttlMin),
+    window: (await $.session.usage()).context.window || prev.window,
+    resetBy: 'model',
+    warned: false,
+  })
 }
 
 function isRec(v: unknown): v is Rec {
@@ -237,6 +281,7 @@ export const register: Register = (on, options) => {
     // paused timer can't drift it) and pop up once when a big chat's cache expires.
     $.clock.every(1000, () => {
       void (async () => {
+        await watchModel($, settings).catch(() => {})
         const rec = await read($, last)
         if (!rec) return
         await update($, tick, n => n + 1)
@@ -265,15 +310,7 @@ export const register: Register = (on, options) => {
     if (e.session_id) await fillIn($, e.session_id, e.transcript_path, ttlFor(settings.memoryMinutes), e.source === 'fork').catch(() => {})
     if (e.source === 'clear') {
       await save($, null, e.session_id)
-      // the fresh chat a /handoff opened: put the line in its box; sending stays the user's
-      const seed = pendingSeed
-      pendingSeed = undefined
-      if (seed && (await $.clock.now()) - seed.at < SEED_MS) {
-        const line = seed.line
-        void $.prompt.fill({ text: line })
-          .then(f => (f.isFilled ? undefined : copyOrSay($, line)))
-          .catch(() => copyOrSay($, line))
-      }
+      void seedFreshChat($).catch(() => {}) // the fresh chat a /handoff opened
     } else if (typeof e.seconds_since_last_response === 'number' && e.context_tokens) {
       const now = await $.clock.now()
       const prev = await read($, last)
@@ -335,18 +372,7 @@ export const register: Register = (on, options) => {
   // A real model switch drops the cache at once: re-price on the new model now.
   // `resume` only restores the chat's own model, so its cache is untouched.
   on('classic.PostModelSwitch', async ($, e, next) => {
-    const prev = await read($, last)
-    if (prev && e.source !== 'resume' && e.from_model !== e.to_model) {
-      await save($, {
-        ...prev,
-        model: e.to_model,
-        prefix: e.context_tokens || prev.prefix,
-        ttlMin: ttlFromUsage(settings.memoryMinutes, {}, prev.ttlMin),
-        window: (await $.session.usage()).context.window || prev.window,
-        resetBy: 'model',
-        warned: false,
-      })
-    }
+    if (e.source !== 'resume' && e.from_model !== e.to_model) await switched($, e.to_model, e.context_tokens, settings)
     return next(e)
   }).catch(($, e, next) => next(e)) // fail open: never get in Claude Code's way
 
@@ -359,7 +385,7 @@ export const register: Register = (on, options) => {
     const r = await next(e)
     try {
       const prev = await read($, last)
-      if (!e.agentId && e.trigger !== 'precompute' && !r.skip && prev) {
+      if (!e.agentId && e.trigger !== 'precompute' && r.messages && prev) {
         // tokensAfter is the summary alone; without it, the kept messages' text (chars / 4).
         // Never usage(): it still holds the size before the compact (issue #11)
         const summary = r.tokensAfter ?? Math.round(r.messages.reduce((n, m) => n + m.text.length, 0) / 4)
@@ -472,7 +498,7 @@ export const register: Register = (on, options) => {
         pendingSeed = { line, at: await $.clock.now() } // after Haiku: the call itself may take minutes
         // /clear is refused from inside this hook (measured), so it starts on a timer just
         // after the command returns; the clear SessionStart above puts the line in the new chat's box
-        $.clock.after(0, () => void clearThenSeed($, line))
+        $.clock.after(0, () => void clearThenSeed($, line).catch(() => {}))
       }
       // a notice row kept in this chat's transcript (the model never reads it), so the line is
       // there whenever the user comes back; command output went unseen after the clear (00:01)
